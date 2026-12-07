@@ -875,15 +875,17 @@ class GeneralLedgerReport(models.AbstractModel):
                         account[grouped_by] = False
                         del account["list_grouped"]
         general_ledger = sorted(general_ledger, key=lambda k: k["code"])
-        # Set the bal_curr of the initial balance to 0 if it does not correspond
-        # (reducing the corresponding of the bal_curr of the initial balance).
+        # An account without its own currency aggregates move lines in several
+        # currencies, so its initial balance "in currency" is a meaningless
+        # mixed sum: zero it out and drop it from the ending balance. An account
+        # that *does* carry a currency has a well-defined opening balance and
+        # must keep it -- see 0a2b2736c, "Add Amount cur. to General Ledger
+        # totals if the account has not set currency", whose condition also
+        # caught the opposite population to the one its own title describes.
         for gl_item in general_ledger:
             if not foreign_currency:
                 continue
-            if (
-                not gl_item["currency_id"]
-                or gl_item["currency_id"] != company.currency_id.id
-            ):
+            if not gl_item["currency_id"]:
                 gl_item["fin_bal"]["bal_curr"] -= gl_item["init_bal"]["bal_curr"]
                 gl_item["init_bal"]["bal_curr"] = 0
                 if "list_grouped" in gl_item:

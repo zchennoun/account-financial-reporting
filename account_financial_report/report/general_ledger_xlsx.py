@@ -153,7 +153,7 @@ class GeneralLedgerXslx(models.AbstractModel):
         # For each account
         for account in general_ledger:
             # Write account title
-            total_bal_curr = 0
+            total_bal_curr = account["init_bal"].get("bal_curr", 0)
             self.write_array_title(
                 account["code"] + " - " + accounts_data[account["id"]]["name"],
                 report_data,
@@ -247,8 +247,13 @@ class GeneralLedgerXslx(models.AbstractModel):
 
             else:
                 # For each partner
-                total_bal_curr = 0
+                total_bal_curr = account["init_bal"].get("bal_curr", 0)
                 for group_item in account["list_grouped"]:
+                    # The cumulative in currency restarts at each partner, like
+                    # the company-currency one (_recalculate_cumul_balance is
+                    # seeded per group). total_bal_curr keeps running over the
+                    # whole account for the account ending balance below.
+                    group_bal_curr = group_item["init_bal"].get("bal_curr", 0)
                     # Write partner title
                     self.write_array_title(group_item["name"], report_data)
 
@@ -340,7 +345,8 @@ class GeneralLedgerXslx(models.AbstractModel):
                             and line_currency_id != company_currency.id
                         ):
                             total_bal_curr += line["bal_curr"]
-                            line.update({"total_bal_curr": total_bal_curr})
+                            group_bal_curr += line["bal_curr"]
+                            line.update({"total_bal_curr": group_bal_curr})
                         self.write_line_from_dict(line, report_data)
 
                     # Display ending balance line for partner

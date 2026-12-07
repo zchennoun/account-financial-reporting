@@ -3,8 +3,12 @@
 # Copyright 2020 ForgeFlow S.L. (https://www.forgeflow.com)
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
 
+import io
+import re
 import time
+import zipfile
 from datetime import date
+from html import unescape
 
 from odoo import api, fields
 from odoo.fields import Command
@@ -810,6 +814,252 @@ class TestGeneralLedgerReport(AccountTestInvoicingCommon):
         )
         self.assertTrue(content)
         self.assertEqual(content_type, "xlsx")
+
+    # ------------------------------------------------------------------
+    # Initial balance in currency
+    # ------------------------------------------------------------------
+
+    def _create_currency_account(self, code, name, currency=None, reconcile=False):
+        return self.env["account.account"].create(
+            {
+                "code": code,
+                "name": name,
+                "account_type": "asset_current",
+                "reconcile": reconcile,
+                "currency_id": currency.id if currency else False,
+                "company_ids": [(6, 0, [self.env.user.company_id.id])],
+            }
+        )
+
+    def _add_currency_move(
+        self, account, partner, date, debit, amount_currency, currency
+    ):
+        journal = self.env["account.journal"].search(
+            [("company_id", "=", self.env.user.company_id.id)], limit=1
+        )
+        move = self.env["account.move"].create(
+            {
+                "journal_id": journal.id,
+                "date": date,
+                "line_ids": [
+                    Command.create(
+                        {
+                            "account_id": account.id,
+                            "partner_id": partner.id,
+                            "debit": debit,
+                            "credit": 0.0,
+                            "currency_id": currency.id,
+                            "amount_currency": amount_currency,
+                        }
+                    ),
+                    Command.create(
+                        {
+                            "account_id": self.income_account.id,
+                            "partner_id": partner.id,
+                            "debit": 0.0,
+                            "credit": debit,
+                            "currency_id": currency.id,
+                            "amount_currency": -amount_currency,
+                        }
+                    ),
+                ],
+            }
+        )
+        move.action_post()
+        return move
+
+    def _currency_report_wizard(self, account, grouped_by="none"):
+        return self.env["general.ledger.report.wizard"].create(
+            {
+                "date_from": self.fy_date_start,
+                "date_to": self.fy_date_end,
+                "target_move": "posted",
+                "hide_account_at_0": False,
+                "company_id": self.env.user.company_id.id,
+                "account_ids": [(6, 0, account.ids)],
+                "fy_start_date": self.fy_date_start,
+                "foreign_currency": True,
+                "centralize": False,
+                "grouped_by": grouped_by,
+            }
+        )
+
+    def _currency_report_values(self, account, grouped_by="none"):
+        wizard = self._currency_report_wizard(account, grouped_by=grouped_by)
+        return self.env[
+            "report.account_financial_report.general_ledger"
+        ]._get_report_values(wizard, wizard._prepare_report_data())
+
+    @staticmethod
+    def _xlsx_rows(content):
+        """Return the first sheet as a list of lists, using the stdlib only."""
+        archive = zipfile.ZipFile(io.BytesIO(content))
+        shared = []
+        if "xl/sharedStrings.xml" in archive.namelist():
+            shared = [
+                unescape(value)
+                for value in re.findall(
+                    r"<t[^>]*>(.*?)</t>",
+                    archive.read("xl/sharedStrings.xml").decode(),
+                    re.S,
+                )
+            ]
+        sheet = archive.read("xl/worksheets/sheet1.xml").decode()
+        # A row or a cell that carries a format but no content is written as a
+        # self-closing tag. It has to be matched on its own: left to the other
+        # branch, its missing closing tag is taken from the next element and
+        # everything in between is swallowed.
+        row_re = re.compile(r"<row\b[^>]*/>|<row\b[^>]*?>(.*?)</row>", re.S)
+        cell_re = re.compile(r"<c\b[^>]*/>|<c\b([^>]*?)>(.*?)</c>", re.S)
+        rows = []
+        for row in row_re.finditer(sheet):
+            cells = []
+            for cell in cell_re.finditer(row.group(1) or ""):
+                attrs, inner = cell.group(1), cell.group(2)
+                if attrs is None:
+                    # An empty cell carries nothing but its format; dropping it
+                    # keeps a row down to the values it actually shows.
+                    continue
+                cell_type = re.search(r't="(\w+)"', attrs)
+                cell_type = cell_type.group(1) if cell_type else ""
+                if cell_type == "inlineStr":
+                    found = re.search(r"<t[^>]*>(.*?)</t>", inner, re.S)
+                    cells.append(unescape(found.group(1)) if found else "")
+                    continue
+                found = re.search(r"<v>(.*?)</v>", inner)
+                if not found:
+                    continue
+                if cell_type == "s":
+                    cells.append(shared[int(found.group(1))])
+                else:
+                    cells.append(found.group(1))
+            rows.append(cells)
+        return rows
+
+    def test_07_initial_balance_in_currency(self):
+        """An account with its own currency keeps its opening balance.
+
+        The report used to zero ``init_bal["bal_curr"]`` for every account
+        whose currency differs from the company one -- that is, for exactly
+        the foreign-currency accounts the column exists for -- and to subtract
+        the same amount from the ending balance, which then showed the period
+        variation instead of the closing balance.
+        """
+        currency = self.setup_other_currency("EUR")
+        account = self._create_currency_account("TEST52000", "FX bank", currency)
+        self._add_currency_move(
+            account, self.partner_a, self.previous_fy_date_end, 100.0, 300.0, currency
+        )
+        self._add_currency_move(
+            account, self.partner_a, self.fy_date_start, 50.0, 150.0, currency
+        )
+
+        gl_item = self._currency_report_values(account)["general_ledger"][0]
+
+        self.assertEqual(gl_item["currency_id"], currency.id)
+        self.assertEqual(gl_item["init_bal"]["bal_curr"], 300.0)
+        self.assertEqual(gl_item["fin_bal"]["bal_curr"], 450.0)
+        # The company-currency columns were never affected.
+        self.assertEqual(gl_item["init_bal"]["balance"], 100.0)
+        self.assertEqual(gl_item["fin_bal"]["balance"], 150.0)
+
+    def test_08_initial_balance_in_currency_mixed_account(self):
+        """An account with no currency of its own still gets a zeroed opening.
+
+        Its balance "in currency" sums move lines in arbitrary currencies, so
+        it is meaningless as an opening figure. Pins the behaviour introduced
+        by 0a2b2736c.
+        """
+        currency = self.setup_other_currency("EUR")
+        account = self._create_currency_account("TEST52100", "Mixed account")
+        self._add_currency_move(
+            account, self.partner_a, self.previous_fy_date_end, 100.0, 300.0, currency
+        )
+        self._add_currency_move(
+            account, self.partner_a, self.fy_date_start, 50.0, 150.0, currency
+        )
+
+        gl_item = self._currency_report_values(account)["general_ledger"][0]
+
+        self.assertFalse(gl_item["currency_id"])
+        self.assertEqual(gl_item["init_bal"]["bal_curr"], 0.0)
+        self.assertEqual(gl_item["fin_bal"]["bal_curr"], 150.0)
+
+    def test_09_xlsx_cumulative_in_currency(self):
+        """ "Cumul cur." starts at the opening balance and restarts per partner.
+
+        It used to start at a literal 0 and, in the grouped layout, to run
+        across every partner of the account while the company-currency
+        cumulative restarted at each of them.
+        """
+        currency = self.setup_other_currency("EUR")
+        account = self._create_currency_account(
+            "TEST52200", "FX receivable", currency, reconcile=True
+        )
+        for partner, opening, movement in (
+            (self.partner_a, (100.0, 300.0), (50.0, 150.0)),
+            (self.partner_b, (200.0, 500.0), (80.0, 200.0)),
+        ):
+            self._add_currency_move(
+                account, partner, self.previous_fy_date_end, *opening, currency
+            )
+            self._add_currency_move(
+                account, partner, self.fy_date_start, *movement, currency
+            )
+
+        wizard = self._currency_report_wizard(account, grouped_by="partners")
+        content, content_type = (
+            self.env["ir.actions.report"]
+            .with_context(
+                active_model=wizard._name,
+                active_id=wizard.id,
+                active_ids=wizard.ids,
+            )
+            ._render_xlsx(
+                "account_financial_report.action_report_general_ledger_xlsx",
+                wizard.ids,
+                wizard._prepare_report_data(),
+            )
+        )
+        self.assertEqual(content_type, "xlsx")
+        rows = self._xlsx_rows(content)
+        header = next(row for row in rows if row and row[0] == "Date")
+
+        # The two last cells of every amount row are "Amount cur." and
+        # "Cumul cur."; an initial balance row repeats the opening in both.
+        self.assertEqual(header[-2:], ["Amount cur.", "Cumul cur."])
+        openings = [
+            float(row[-1])
+            for row in rows
+            if row and row[0] == "Partner Initial balance"
+        ]
+        self.assertEqual(openings, [300.0, 500.0])
+
+        # Only a move line row is as wide as the header.
+        cumuls = [
+            float(row[-1])
+            for row in rows
+            if len(row) == len(header) and row[0] != "Date"
+        ]
+        # One move line per partner: each cumulative starts from that
+        # partner's own opening rather than from 0 or from the previous one.
+        self.assertEqual(cumuls, [450.0, 700.0])
+
+        # Each partner closes on its own running total, the account on the
+        # sum of them.
+        endings = [
+            (row[1], float(row[-1]), float(row[-2]))
+            for row in rows
+            if len(row) > 1 and row[1].endswith("nding balance")
+        ]
+        self.assertEqual(
+            endings,
+            [
+                ("Partner ending balance", 450.0, 450.0),
+                ("Partner ending balance", 700.0, 700.0),
+                ("Ending balance", 1150.0, 1150.0),
+            ],
+        )
 
     def test_validate_date(self):
         company_id = self.env.user.company_id
